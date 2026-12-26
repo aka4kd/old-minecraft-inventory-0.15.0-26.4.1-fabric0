@@ -8,6 +8,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
 import net.minecraft.client.gui.screens.inventory.InventoryScreen;
 import net.minecraft.client.gui.screens.recipebook.RecipeCollection;
+import net.minecraft.client.gui.screens.social.EntityPortraitWidget;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.core.component.DataComponents;
@@ -234,6 +235,16 @@ public class PocketScreen extends Screen {
         } else if (view == View.ARMOR) {
             bevel(g, 37, 6, 187, 237, 0xFF2E2A2B, 0xFFBDAEA9, 0xFF726467);
             bevel(g, 249, 6, right - 253, 237, 0xFF2E2A2B, 0xFFBDAEA9, 0xFF726467);
+            // фигурка игрока: в координатах экрана, за курсором следит сама игра
+            g.pose().popMatrix();
+            EntityPortraitWidget.extractEntityInInventoryFollowsMouse(g,
+                    (int) (left + 300 * scale), (int) (top + 100 * scale),
+                    (int) (left + 390 * scale), (int) (top + 230 * scale),
+                    50 * scale, 0.0625F, minecraft.player);
+            g.pose().pushMatrix();
+            g.pose().translate(left, top);
+            g.pose().scale(scale, scale);
+
             var owned = armorSlots();
             for (int i = 0; i < owned.size() && i < 63; i++) {
                 int x = 39 + i % 7 * 26, y = 8 + i / 7 * 26;
