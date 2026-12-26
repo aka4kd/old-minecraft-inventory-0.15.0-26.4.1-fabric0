@@ -12,3 +12,11 @@ jobs:
       - run: gradle build
       - uses: actions/upload-artifact@v4
         with: { name: mod, path: build/libs/*.jar }
+      - name: signature
+        if: always()
+        run: |
+          for j in $(find ~/.gradle . -name '*.jar' -path '*minecraft*'); do
+            for c in $(unzip -Z1 "$j" | grep '/EntityPortraitWidget.*\.class$'); do
+              c=${c%.class}; echo "== $c"; javap -cp "$j" "${c//\//.}"
+            done
+          done
