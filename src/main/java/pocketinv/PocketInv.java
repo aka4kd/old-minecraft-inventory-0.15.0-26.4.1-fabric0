@@ -7,6 +7,7 @@ import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenKeyboardEvents;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
 import net.minecraft.client.gui.screens.inventory.InventoryScreen;
 
@@ -24,7 +25,15 @@ public class PocketInv implements ClientModInitializer {
             boolean creative = screen instanceof CreativeModeInventoryScreen;
             boolean survival = screen instanceof InventoryScreen
                     && client.player != null && !client.player.hasInfiniteMaterials();
-            if (!creative && !survival) return;
+            if (!creative && !survival) {
+                if (!vanillaMode && screen instanceof AbstractContainerScreen<?> container
+                        && !(screen instanceof InventoryScreen)
+                        && PocketContainer.supports(container.getMenu())) {
+                    client.execute(() -> client.gui.setScreen(
+                            new PocketContainer(container.getMenu(), container.getTitle())));
+                }
+                return;
+            }
 
             if (!vanillaMode) {
                 client.execute(() -> client.gui.setScreen(new PocketScreen()));

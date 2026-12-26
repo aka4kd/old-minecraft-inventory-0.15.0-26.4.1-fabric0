@@ -54,6 +54,7 @@ public class PocketScreen extends Screen {
     private List<Recipe> recipes = new ArrayList<>();
     private Recipe chosen;
     private int takeTicks;
+    private int pressed;
 
     public PocketScreen() {
         super(Component.literal("Инвентарь 0.15"));
@@ -151,6 +152,7 @@ public class PocketScreen extends Screen {
     @Override
     public void tick() {
         if (view == View.CRAFT) refreshRecipes();
+        if (pressed > 0) pressed--;
         if (takeTicks > 0) {
             takeTicks--;
             if (!minecraft.player.inventoryMenu.getSlot(0).getItem().isEmpty()) {
@@ -287,9 +289,10 @@ public class PocketScreen extends Screen {
                     g.item(parts.get(i).resolveForFirstStack(context()), 327 + i % cols * 20, 22 + i / cols * 20);
                 }
                 g.centeredText(font, chosen.result.getHoverName(), 345, 76, 0xFFFFFFFF);
-                bevel(g, 312, 97, 66, 26, 0xFFBDAEA9, 0xFF2E2A2B, chosen.craftable ? 0xFF948681 : 0xFF6A605E);
-                g.text(font, chosen.result.getCount() + " x", 322, 106, 0xFFFFFFFF);
-                g.item(chosen.result, 351, 102);
+                Ui.button(g, 312, 97, 66, 26, pressed > 0, chosen.craftable);
+                int shift = pressed > 0 ? 1 : 0;
+                g.text(font, chosen.result.getCount() + " x", 322 + shift, 106 + shift, 0xFFFFFFFF);
+                g.item(chosen.result, 351 + shift, 102 + shift);
             }
         }
 
@@ -322,7 +325,7 @@ public class PocketScreen extends Screen {
             }
         }
 
-        if (!hovered.isEmpty()) g.centeredText(font, hovered.getHoverName(), 240, 231, 0xFFFFFFFF);
+        Ui.describe(g, font, hovered, 240, 244);
 
         ItemStack cursor = creative ? held : menu.getCarried();
         if (!cursor.isEmpty()) {
@@ -404,6 +407,7 @@ public class PocketScreen extends Screen {
     }
 
     private void show(View next) {
+        Ui.sound();
         view = next;
         scroll = 0;
         if (next == View.CRAFT) refreshRecipes();
@@ -454,6 +458,8 @@ public class PocketScreen extends Screen {
                 minecraft.gameMode.handlePlaceRecipe(minecraft.player.inventoryMenu.containerId,
                         chosen.entry.id(), event.hasShiftDown());
                 takeTicks = 40;
+                pressed = 4;
+                Ui.sound();
                 return true;
             }
         }
@@ -498,6 +504,45 @@ public class PocketScreen extends Screen {
         return true;
     }
 
+    /** Переложить предмет под курсором в ячейку хотбара (0..8) или в левую руку (40). */
+    private boolean swapHovered(int key) {
+        double x = (minecraft.mouseHandler.getScaledXPos(minecraft.getWindow()) - left) / scale;
+        double y = (minecraft.mouseHandler.getScaledYPos(minecraft.getWindow()) - top) / scale;
+        var menu = minecraft.player.inventoryMenu;
+        int target = key == 40 ? 45 : 36 + key;
+        int from = -1;
+        for (Cell c : cells()) {
+            if (in(x, y, c.x, c.y, c.size, c.size)) from = c.slot;
+        }
+        if (view == View.ARMOR) {
+            var owned = armorSlots();
+            for (int i = 0; i < owned.size() && i < 63; i++) {
+                if (in(x, y, 39 + i % 7 * 26, 8 + i / 7 * 26, 26, 26)) from = owned.get(i);
+            }
+        }
+        if (from >= 0) {
+            if (!creative) {
+                if (from != target) click(from, key, ContainerInput.SWAP);
+            } else if (from != target) {
+                ItemStack a = menu.getSlot(from).getItem().copy();
+                ItemStack b = menu.getSlot(target).getItem().copy();
+                if (!menu.getSlot(from).mayPlace(b) && !b.isEmpty()) return true;
+                setSlot(target, a);
+                setSlot(from, b);
+            }
+            return true;
+        }
+        if (view == View.ITEMS && in(x, y, 44, 10, COLS * CELL, ROWS * CELL)) {
+            int index = (scroll + (int) (y - 10) / CELL) * COLS + (int) (x - 44) / CELL;
+            if (index < pages.get(page).size()) {
+                ItemStack stack = pages.get(page).get(index);
+                setSlot(target, stack.copyWithCount(stack.getMaxStackSize()));
+            }
+            return true;
+        }
+        return false;
+    }
+
     @Override
     public boolean keyPressed(KeyEvent event) {
         var player = minecraft.player;
@@ -509,6 +554,8 @@ public class PocketScreen extends Screen {
                     : new InventoryScreen(player));
             return true;
         }
+        int key = Ui.swapKey(event);
+        if (key >= 0 && swapHovered(key)) return true;
         if (minecraft.options.keyInventory.matches(event)) {
             onClose();
             return true;
