@@ -39,7 +39,7 @@ final class Ui {
 
     static void sound() {
         Minecraft.getInstance().getSoundManager()
-                .play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK, 1.0F));
+                .play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK));
     }
 
     /** Номер ячейки для клавиш 1-9 (0..8) и F (40), иначе -1. */
