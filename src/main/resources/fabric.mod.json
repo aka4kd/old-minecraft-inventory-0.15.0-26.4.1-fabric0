@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "pocketinv",
+  "version": "1.0.0",
+  "name": "Pocket Inventory 0.15",
+  "environment": "client",
+  "entrypoints": { "client": ["pocketinv.PocketInv"] },
+  "depends": { "fabricloader": ">=0.20.1", "minecraft": ">=26.4.1", "java": ">=25", "fabric-api": "*" }
+}
