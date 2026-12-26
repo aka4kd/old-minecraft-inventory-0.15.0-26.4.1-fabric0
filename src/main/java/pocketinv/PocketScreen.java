@@ -3,31 +3,56 @@ package pocketinv;
 import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
+import net.minecraft.client.gui.screens.inventory.InventoryScreen;
+import net.minecraft.client.gui.screens.recipebook.RecipeCollection;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.context.ContextMap;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.player.StackedItemContents;
+import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.item.CreativeModeTab;
 import net.minecraft.world.item.CreativeModeTabs;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.crafting.display.RecipeDisplayEntry;
+import net.minecraft.world.item.crafting.display.ShapedCraftingRecipeDisplay;
+import net.minecraft.world.item.crafting.display.ShapelessCraftingRecipeDisplay;
+import net.minecraft.world.item.crafting.display.SlotDisplay;
+import net.minecraft.world.item.crafting.display.SlotDisplayContext;
 
 public class PocketScreen extends Screen {
-    private static final int COLS = 15, ROWS = 8, CELL = 18;
-    private static final int W = 330, H = 190, GRID_X = 30, GRID_Y = 14;
+    private static final int W = 480, H = 270;
+    private static final int COLS = 15, ROWS = 8, CELL = 26;
+    private static final int RECIPE_COLS = 7;
+    private static final Identifier DIRT = Identifier.withDefaultNamespace("textures/block/dirt.png");
+    private enum View { ITEMS, ARMOR, CRAFT, CHEST }
 
-    // правые вкладки сверху вниз, как в 0.15: природа, предметы, декор, строительство
+    /** Ячейка настоящего инвентаря на экране. */
+    private record Cell(int slot, int x, int y, int size) {}
+
     private final List<List<ItemStack>> pages = new ArrayList<>();
-    private final ItemStack[] icons = {
-        new ItemStack(Items.WHEAT_SEEDS), new ItemStack(Items.IRON_SWORD),
-        new ItemStack(Items.BOOKSHELF), new ItemStack(Items.BRICKS)
-    };
     private static int page = 1;
+    private View view;
     private int scroll;
-    private double dragged;
+    private double wheel;
     private float scale = 1, left, top;
+    private boolean creative;
+    /** Предмет "на курсоре" в креативе. */
+    private ItemStack held = ItemStack.EMPTY;
+
+    /** Рецепт из книги рецептов, который помещается в сетку 2x2. */
+    private record Recipe(RecipeDisplayEntry entry, ItemStack result, boolean craftable) {}
+    private List<Recipe> recipes = new ArrayList<>();
+    private Recipe chosen;
+    private int takeTicks;
 
     public PocketScreen() {
         super(Component.literal("Инвентарь 0.15"));
@@ -36,31 +61,102 @@ public class PocketScreen extends Screen {
     @Override
     protected void init() {
         var player = minecraft.player;
-        CreativeModeTabs.tryRebuildTabContents(player.connection.enabledFeatures(),
-                minecraft.options.operatorItemsTab().get(), player.level().registryAccess());
+        creative = player.hasInfiniteMaterials();
+        if (view == null) view = creative ? View.ITEMS : View.CHEST;
         pages.clear();
         for (int i = 0; i < 4; i++) pages.add(new ArrayList<>());
-        for (CreativeModeTab tab : BuiltInRegistries.CREATIVE_MODE_TAB) {
-            var id = BuiltInRegistries.CREATIVE_MODE_TAB.getKey(tab);
-            int target = switch (id.getPath()) {
-                case "natural_blocks", "food_and_drinks" -> 0;
-                case "tools_and_utilities", "combat", "ingredients", "spawn_eggs" -> 1;
-                case "functional_blocks", "redstone_blocks", "colored_blocks" -> 2;
-                case "building_blocks" -> 3;
-                case "search", "hotbar", "inventory", "op_blocks" -> -1;
-                default -> 2; // вкладки других модов
-            };
-            if (target >= 0) pages.get(target).addAll(tab.getDisplayItems());
+        if (creative) {
+            CreativeModeTabs.tryRebuildTabContents(player.connection.enabledFeatures(),
+                    minecraft.options.operatorItemsTab().get(), player.level().registryAccess());
+            for (CreativeModeTab tab : BuiltInRegistries.CREATIVE_MODE_TAB) {
+                int target = switch (BuiltInRegistries.CREATIVE_MODE_TAB.getKey(tab).getPath()) {
+                    case "natural_blocks", "food_and_drinks" -> 0;
+                    case "tools_and_utilities", "combat", "ingredients", "spawn_eggs" -> 1;
+                    case "building_blocks" -> 3;
+                    case "search", "hotbar", "inventory", "op_blocks" -> -1;
+                    default -> 2;
+                };
+                if (target >= 0) pages.get(target).addAll(tab.getDisplayItems());
+            }
         }
         scale = Math.min(width / (float) W, height / (float) H);
         left = (width - W * scale) / 2;
         top = (height - H * scale) / 2;
-        clamp();
     }
 
-    private void clamp() {
-        int max = Math.max(0, (pages.get(page).size() + COLS - 1) / COLS - ROWS);
-        scroll = Math.max(0, Math.min(scroll, max));
+    private List<Cell> cells() {
+        List<Cell> list = new ArrayList<>();
+        for (int i = 0; i < 9; i++) list.add(new Cell(36 + i, 151 + i * 20, 249, 20));
+        if (view == View.CHEST) {
+            int cols = creative ? 15 : 16;
+            int x0 = creative ? 44 : 47;
+            for (int i = 0; i < 27; i++) list.add(new Cell(9 + i, x0 + i % cols * 26, 10 + i / cols * 26, 26));
+        } else if (view == View.ARMOR) {
+            for (int i = 0; i < 4; i++) list.add(new Cell(5 + i, 227, 76 + i * 24, 20));
+        }
+        return list;
+    }
+
+    /** Броня из инвентаря для левого списка на вкладке экипировки. */
+    private List<Integer> armorSlots() {
+        List<Integer> list = new ArrayList<>();
+        for (int i = 9; i < 45; i++) {
+            if (armorTarget(minecraft.player.inventoryMenu.getSlot(i).getItem()) >= 0) list.add(i);
+        }
+        return list;
+    }
+
+    private static int armorTarget(ItemStack stack) {
+        var equip = stack.get(DataComponents.EQUIPPABLE);
+        if (equip == null) return -1;
+        EquipmentSlot slot = equip.slot();
+        return switch (slot) {
+            case HEAD -> 5;
+            case CHEST -> 6;
+            case LEGS -> 7;
+            case FEET -> 8;
+            default -> -1;
+        };
+    }
+
+    private ContextMap context() {
+        return SlotDisplayContext.fromLevel(minecraft.level);
+    }
+
+    private void refreshRecipes() {
+        var contents = new StackedItemContents();
+        minecraft.player.getInventory().fillStackedContents(contents);
+        List<Recipe> found = new ArrayList<>();
+        for (RecipeCollection collection : minecraft.player.getRecipeBook().getCollections()) {
+            for (RecipeDisplayEntry entry : collection.getRecipes()) {
+                boolean fits = switch (entry.display()) {
+                    case ShapedCraftingRecipeDisplay d -> d.width() <= 2 && d.height() <= 2;
+                    case ShapelessCraftingRecipeDisplay d -> d.ingredients().size() <= 4;
+                    default -> false;
+                };
+                if (!fits) continue;
+                var results = entry.resultItems(context());
+                if (!results.isEmpty()) found.add(new Recipe(entry, results.get(0), entry.canCraft(contents)));
+            }
+        }
+        found.sort((p, q) -> Boolean.compare(q.craftable, p.craftable));
+        recipes = found;
+        if (chosen != null) {
+            var id = chosen.entry.id();
+            chosen = found.stream().filter(r -> r.entry.id().equals(id)).findFirst().orElse(null);
+        }
+    }
+
+    @Override
+    public void tick() {
+        if (view == View.CRAFT) refreshRecipes();
+        if (takeTicks > 0) {
+            takeTicks--;
+            if (!minecraft.player.inventoryMenu.getSlot(0).getItem().isEmpty()) {
+                click(0, 0, ContainerInput.QUICK_MOVE);
+                takeTicks = 0;
+            }
+        }
     }
 
     private static boolean in(double x, double y, int rx, int ry, int w, int h) {
@@ -72,119 +168,346 @@ public class PocketScreen extends Screen {
         g.fill(x + 1, y + 1, x + w - 1, y + h - 1, fill);
     }
 
+    /** Объёмная рамка как в 0.15: светлый край сверху слева, тёмный снизу справа. */
+    private static void bevel(GuiGraphicsExtractor g, int x, int y, int w, int h, int topLeft, int bottomRight, int fill) {
+        g.fill(x, y, x + w, y + h, bottomRight);
+        g.fill(x, y, x + w - 1, y + h - 1, topLeft);
+        g.fill(x + 1, y + 1, x + w - 1, y + h - 1, fill);
+    }
+
+    private static void slot(GuiGraphicsExtractor g, int x, int y, int size) {
+        bevel(g, x, y, size, size, 0xFF1F1D1D, 0xFF6E6667, 0xFF484344);
+    }
+
+    private void tab(GuiGraphicsExtractor g, int x, int y, boolean active, ItemStack icon) {
+        bevel(g, x, y, 28, 28, 0xFFBDAEA9, 0xFF4F474A, active ? 0xFF948681 : 0xFF857873);
+        g.item(icon, x + 6, y + 6);
+    }
+
+    private void hover(GuiGraphicsExtractor g, int x, int y, int size) {
+        g.fill(x + 1, y + 1, x + size - 1, y + size - 1, 0x40FFFFFF);
+    }
+
+    @Override
+    public void extractBackground(GuiGraphicsExtractor g) {
+        for (int x = 0; x < width; x += 32) {
+            for (int y = 0; y < height; y += 32) {
+                g.blit(GuiPipeline.TEXTURED, DIRT, x, y, 0, 0, 32, 32, 32, 32);
+            }
+        }
+        g.fill(0, 0, width, height, 0x99000000);
+    }
+
     @Override
     public void extractRenderState(GuiGraphicsExtractor g) {
-        double sx = minecraft.mouseHandler.getScaledXPos(minecraft.getWindow());
-        double sy = minecraft.mouseHandler.getScaledYPos(minecraft.getWindow());
-        double mx = (sx - left) / scale, my = (sy - top) / scale;
+        double mx = (g.mouseX() - left) / scale, my = (g.mouseY() - top) / scale;
+        var menu = minecraft.player.inventoryMenu;
         ItemStack hovered = ItemStack.EMPTY;
 
         g.pose().pushMatrix();
         g.pose().translate(left, top);
         g.pose().scale(scale, scale);
 
-        box(g, 26, 8, 278, 154, 0xFFC6C6C6, 0xFF4A4A4A);
+        int right = creative ? 446 : 477;
+        bevel(g, 33, 3, right - 33, 244, 0xFFBDAEA9, 0xFF4F474A, 0xFF948681);
 
-        List<ItemStack> items = pages.get(page);
-        for (int i = 0; i < COLS * ROWS; i++) {
-            int x = GRID_X + (i % COLS) * CELL, y = GRID_Y + (i / COLS) * CELL;
-            box(g, x, y, CELL, CELL, 0xFF8B8B8B, 0xFF424242);
-            int index = scroll * COLS + i;
-            if (index >= items.size()) continue;
-            g.item(items.get(index), x + 1, y + 1);
-            if (in(mx, my, x, y, CELL, CELL)) {
-                hovered = items.get(index);
-                g.fill(x + 1, y + 1, x + CELL - 1, y + CELL - 1, 0x40FFFFFF);
+        if (view == View.ITEMS || view == View.CHEST) {
+            g.fill(37, 6, right - 4, 243, 0xFF333333);
+        }
+
+        if (view == View.ITEMS) {
+            List<ItemStack> items = pages.get(page);
+            for (int i = 0; i < COLS * ROWS; i++) {
+                int x = 44 + i % COLS * CELL, y = 10 + i / COLS * CELL;
+                int index = scroll * COLS + i;
+                if (index >= items.size()) continue;
+                slot(g, x, y, CELL);
+                g.item(items.get(index), x + 5, y + 5);
+                if (in(mx, my, x, y, CELL, CELL)) {
+                    hovered = items.get(index);
+                    hover(g, x, y, CELL);
+                }
+            }
+            int total = Math.max(ROWS, (items.size() + COLS - 1) / COLS);
+            int track = ROWS * CELL;
+            g.fill(437, 10 + scroll * track / total, 439, 10 + (scroll + ROWS) * track / total, 0xFFE0E0E0);
+        } else if (view == View.ARMOR) {
+            bevel(g, 37, 6, 187, 237, 0xFF2E2A2B, 0xFFBDAEA9, 0xFF726467);
+            bevel(g, 249, 6, right - 253, 237, 0xFF2E2A2B, 0xFFBDAEA9, 0xFF726467);
+            var owned = armorSlots();
+            for (int i = 0; i < owned.size() && i < 63; i++) {
+                int x = 39 + i % 7 * 26, y = 8 + i / 7 * 26;
+                ItemStack stack = menu.getSlot(owned.get(i)).getItem();
+                slot(g, x, y, 26);
+                g.item(stack, x + 5, y + 5);
+                if (in(mx, my, x, y, 26, 26)) {
+                    hovered = stack;
+                    hover(g, x, y, 26);
+                }
+            }
+        } else if (view == View.CRAFT) {
+            g.fill(37, 6, 246, 243, 0xFF333333);
+            for (int i = 0; i < recipes.size() - scroll * RECIPE_COLS && i < RECIPE_COLS * ROWS; i++) {
+                Recipe r = recipes.get(scroll * RECIPE_COLS + i);
+                int x = 44 + i % RECIPE_COLS * 26, y = 10 + i / RECIPE_COLS * 26;
+                slot(g, x, y, 26);
+                g.item(r.result, x + 5, y + 5);
+                if (!r.craftable) {
+                    g.fill(x + 1, y + 1, x + 25, y + 25, 0x99222222);
+                    g.text(font, "0", x + 17, y + 15, 0xFFAAAAAA);
+                }
+                if (in(mx, my, x, y, 26, 26)) {
+                    hovered = r.result;
+                    hover(g, x, y, 26);
+                }
+            }
+            if (chosen != null) {
+                int cols = 2;
+                List<SlotDisplay> parts = switch (chosen.entry.display()) {
+                    case ShapedCraftingRecipeDisplay d -> {
+                        cols = d.width();
+                        yield d.ingredients();
+                    }
+                    case ShapelessCraftingRecipeDisplay d -> d.ingredients();
+                    default -> List.of();
+                };
+                for (int i = 0; i < 4; i++) slot(g, 325 + i % 2 * 20, 20 + i / 2 * 20, 20);
+                for (int i = 0; i < parts.size(); i++) {
+                    g.item(parts.get(i).resolveForFirstStack(context()), 327 + i % cols * 20, 22 + i / cols * 20);
+                }
+                g.centeredText(font, chosen.result.getHoverName(), 345, 76, 0xFFFFFFFF);
+                bevel(g, 312, 97, 66, 26, 0xFFBDAEA9, 0xFF2E2A2B, chosen.craftable ? 0xFF948681 : 0xFF6A605E);
+                g.text(font, chosen.result.getCount() + " x", 322, 106, 0xFFFFFFFF);
+                g.item(chosen.result, 351, 102);
             }
         }
 
-        // полоса прокрутки
-        int total = Math.max(ROWS, (items.size() + COLS - 1) / COLS);
-        int track = ROWS * CELL;
-        g.fill(301, GRID_Y + scroll * track / total, 303, GRID_Y + (scroll + ROWS) * track / total, 0xFFE0E0E0);
-
-        for (int i = 0; i < 4; i++) {
-            int y = 70 + i * 23, x = i == page ? 302 : 304;
-            box(g, x, y, 26, 22, 0xFF555555, i == page ? 0xFFC6C6C6 : 0xFF8E8E8E);
-            g.item(icons[i], x + 5, y + 3);
+        var inv = minecraft.player.getInventory();
+        for (Cell c : cells()) {
+            slot(g, c.x, c.y, c.size);
+            if (c.slot == 36 + inv.getSelectedSlot()) g.outline(c.x, c.y, c.size, c.size, 0xFFFFFFFF);
+            ItemStack stack = menu.getSlot(c.slot).getItem();
+            int off = (c.size - 16) / 2;
+            g.item(stack, c.x + off, c.y + off);
+            g.itemDecorations(font, stack, c.x + off, c.y + off);
+            if (in(mx, my, c.x, c.y, c.size, c.size)) {
+                hovered = stack;
+                hover(g, c.x, c.y, c.size);
+            }
         }
 
-        box(g, 2, 139, 26, 22, 0xFF555555, 0xFF8E8E8E);
-        g.item(new ItemStack(Items.CHEST), 7, 142);
+        // левые вкладки: крестик, броня, верстак, сундук
+        bevel(g, 6, 3, 28, 28, 0xFFBDAEA9, 0xFF4F474A, 0xFF948681);
+        bevel(g, 11, 8, 18, 18, 0xFFBDAEA9, 0xFF2E2A2B, 0xFF857873);
+        g.centeredText(font, "✕", 20, 13, 0xFFFFFFFF);
+        tab(g, 6, 152, view == View.ARMOR, new ItemStack(Items.IRON_CHESTPLATE));
+        tab(g, 6, 184, view == View.CRAFT, new ItemStack(Items.CRAFTING_TABLE));
+        tab(g, 6, 216, view == View.CHEST, new ItemStack(Items.CHEST));
 
-        var inv = minecraft.player.getInventory();
-        for (int i = 0; i < 9; i++) {
-            int x = 84 + i * 18;
-            box(g, x, 166, 18, 18, i == inv.getSelectedSlot() ? 0xFFFFFFFF : 0xFF8B8B8B, 0xFF424242);
-            g.item(inv.getItem(i), x + 1, 167);
+        if (creative) {
+            var icons = List.of(Items.WHEAT_SEEDS, Items.IRON_SWORD, Items.BOOKSHELF, Items.BRICKS);
+            for (int i = 0; i < 4; i++) {
+                tab(g, 445, 120 + i * 32, view == View.ITEMS && i == page, new ItemStack(icons.get(i)));
+            }
+        }
+
+        if (!hovered.isEmpty()) g.centeredText(font, hovered.getHoverName(), 240, 231, 0xFFFFFFFF);
+
+        ItemStack cursor = creative ? held : menu.getCarried();
+        if (!cursor.isEmpty()) {
+            g.nextStratum();
+            g.item(cursor, (int) mx - 8, (int) my - 8);
+            g.itemDecorations(font, cursor, (int) mx - 8, (int) my - 8);
         }
         g.pose().popMatrix();
+    }
 
-        if (!hovered.isEmpty()) g.setTooltipForNextFrame(font, hovered, (int) sx, (int) sy);
+    private void setSlot(int slot, ItemStack stack) {
+        minecraft.player.inventoryMenu.getSlot(slot).setByPlayer(stack);
+        minecraft.gameMode.handleCreativeModeItemAdd(stack, slot);
+    }
+
+    /** Обычная механика: взять, положить, поменять местами; ПКМ кладёт по одному. */
+    private void creativeClick(int slot, int button) {
+        var target = minecraft.player.inventoryMenu.getSlot(slot);
+        if (!held.isEmpty() && !target.mayPlace(held)) return;
+        ItemStack there = target.getItem().copy();
+
+        if (held.isEmpty()) {
+            if (there.isEmpty()) return;
+            held = there.split(button == 1 ? (there.getCount() + 1) / 2 : there.getCount());
+            setSlot(slot, there);
+        } else if (there.isEmpty() || ItemStack.isSameItemSameComponents(held, there)) {
+            int room = Math.min(held.getMaxStackSize(), target.getMaxStackSize(held)) - there.getCount();
+            int move = Math.min(room, button == 1 ? 1 : held.getCount());
+            if (move <= 0) return;
+            int count = there.getCount() + move;
+            setSlot(slot, held.copyWithCount(count));
+            held.shrink(move);
+        } else if (held.getCount() <= target.getMaxStackSize(held)) {
+            setSlot(slot, held);
+            held = there;
+        }
+    }
+
+    private void click(int slot, int button, ContainerInput type) {
+        minecraft.gameMode.handleContainerInput(minecraft.player.inventoryMenu.containerId,
+                slot, button, type, minecraft.player);
+    }
+
+    private ItemStack menuCarried() {
+        return minecraft.player.inventoryMenu.getCarried();
+    }
+
+    /** Надеть предмет из списка, меняя его местами с уже надетым. */
+    private void equip(int from) {
+        var menu = minecraft.player.inventoryMenu;
+        int to = armorTarget(menu.getSlot(from).getItem());
+        if (creative) {
+            ItemStack item = menu.getSlot(from).getItem().copy();
+            ItemStack old = menu.getSlot(to).getItem().copy();
+            setSlot(to, item);
+            setSlot(from, old);
+        } else if (menuCarried().isEmpty()) {
+            click(from, 0, ContainerInput.PICKUP);
+            click(to, 0, ContainerInput.PICKUP);
+            click(from, 0, ContainerInput.PICKUP);
+        }
+    }
+
+    private void unequip(int from) {
+        if (!creative) {
+            click(from, 0, ContainerInput.QUICK_MOVE);
+            return;
+        }
+        var menu = minecraft.player.inventoryMenu;
+        ItemStack item = menu.getSlot(from).getItem().copy();
+        if (item.isEmpty()) return;
+        for (int i = 9; i < 45; i++) {
+            if (menu.getSlot(i).getItem().isEmpty()) {
+                setSlot(i, item);
+                setSlot(from, ItemStack.EMPTY);
+                return;
+            }
+        }
+    }
+
+    private void show(View next) {
+        view = next;
+        scroll = 0;
+        if (next == View.CRAFT) refreshRecipes();
     }
 
     @Override
     public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
         double x = (event.x() - left) / scale, y = (event.y() - top) / scale;
-        var player = minecraft.player;
-        var inv = player.getInventory();
-        dragged = 0;
+        int button = event.button() == 3 ? 1 : 0; // в 26.4 правая кнопка = 3
 
-        for (int i = 0; i < 4; i++) {
-            if (in(x, y, 302, 70 + i * 23, 28, 22)) {
-                page = i;
-                scroll = 0;
-                return true;
-            }
-        }
-        if (in(x, y, 2, 139, 26, 22)) {
-            var vanilla = new CreativeModeInventoryScreen(player,
-                    player.connection.enabledFeatures(), minecraft.options.operatorItemsTab().get());
-            PocketInv.allowed = vanilla;
-            minecraft.gui.setScreen(vanilla);
-            return true;
-        }
-        for (int i = 0; i < 9; i++) {
-            if (in(x, y, 84 + i * 18, 166, 18, 18)) {
-                inv.setSelectedSlot(i);
-                return true;
-            }
-        }
-        if (in(x, y, GRID_X, GRID_Y, COLS * CELL, ROWS * CELL)) {
-            int index = (scroll + (int) (y - GRID_Y) / CELL) * COLS + (int) (x - GRID_X) / CELL;
-            if (index < pages.get(page).size()) {
-                // в первую пустую ячейку хотбара, иначе в выбранную
-                int slot = inv.getSelectedSlot();
-                for (int i = 0; i < 9; i++) {
-                    if (inv.getItem(i).isEmpty()) { slot = i; break; }
+        if (in(x, y, 6, 3, 28, 28)) { onClose(); return true; }
+        if (in(x, y, 6, 152, 28, 28)) { show(View.ARMOR); return true; }
+        if (in(x, y, 6, 184, 28, 28)) { show(View.CRAFT); return true; }
+        if (in(x, y, 6, 216, 28, 28)) { show(View.CHEST); return true; }
+        if (creative) {
+            for (int i = 0; i < 4; i++) {
+                if (in(x, y, 445, 120 + i * 32, 28, 28)) {
+                    page = i;
+                    show(View.ITEMS);
+                    return true;
                 }
-                ItemStack stack = pages.get(page).get(index).copy();
-                inv.setItem(slot, stack);
-                inv.setSelectedSlot(slot);
-                minecraft.gameMode.handleCreativeModeItemAdd(stack, 36 + slot);
+            }
+        }
+
+        if (view == View.ARMOR) {
+            var owned = armorSlots();
+            for (int i = 0; i < owned.size() && i < 63; i++) {
+                if (in(x, y, 39 + i % 7 * 26, 8 + i / 7 * 26, 26, 26)) {
+                    equip(owned.get(i));
+                    return true;
+                }
+            }
+            for (int i = 0; i < 4; i++) {
+                if (held.isEmpty() && menuCarried().isEmpty() && in(x, y, 227, 76 + i * 24, 20, 20)) {
+                    unequip(5 + i);
+                    return true;
+                }
+            }
+        }
+        if (view == View.CRAFT) {
+            for (int i = 0; i < recipes.size() - scroll * RECIPE_COLS && i < RECIPE_COLS * ROWS; i++) {
+                if (in(x, y, 44 + i % RECIPE_COLS * 26, 10 + i / RECIPE_COLS * 26, 26, 26)) {
+                    chosen = recipes.get(scroll * RECIPE_COLS + i);
+                    return true;
+                }
+            }
+            if (chosen != null && chosen.craftable && in(x, y, 312, 97, 66, 26)) {
+                minecraft.gameMode.handlePlaceRecipe(minecraft.player.inventoryMenu.containerId,
+                        chosen.entry.id(), event.hasShiftDown());
+                takeTicks = 40;
+                return true;
+            }
+        }
+
+        for (Cell c : cells()) {
+            if (!in(x, y, c.x, c.y, c.size, c.size)) continue;
+            if (creative) creativeClick(c.slot, button);
+            else click(c.slot, button, event.hasShiftDown() ? ContainerInput.QUICK_MOVE : ContainerInput.PICKUP);
+            return true;
+        }
+
+        if (view == View.ITEMS && in(x, y, 44, 10, COLS * CELL, ROWS * CELL)) {
+            int index = (scroll + (int) (y - 10) / CELL) * COLS + (int) (x - 44) / CELL;
+            if (!held.isEmpty()) {
+                held = ItemStack.EMPTY; // вернуть в каталог
+            } else if (index < pages.get(page).size()) {
+                ItemStack stack = pages.get(page).get(index);
+                held = stack.copyWithCount(event.hasShiftDown() ? stack.getMaxStackSize() : 1);
             }
             return true;
         }
-        return super.mouseClicked(event, doubleClick);
+
+        if (!in(x, y, 33, 3, (creative ? 446 : 477) - 33, 244)) { // клик мимо окна выбрасывает предмет
+            if (!creative) click(-999, button, ContainerInput.PICKUP);
+            else if (!held.isEmpty()) {
+                minecraft.gameMode.handleCreativeModeItemDrop(held);
+                held = ItemStack.EMPTY;
+            }
+        }
+        return true;
     }
 
     @Override
     public boolean mouseScrolled(double x, double y, double dx, double dy) {
-        dragged += dy;
-        int steps = (int) dragged;
-        dragged -= steps;
-        scroll -= steps;
-        clamp();
+        wheel += dy;
+        int steps = (int) wheel;
+        wheel -= steps;
+        int cols = view == View.CRAFT ? RECIPE_COLS : COLS;
+        int size = view == View.CRAFT ? recipes.size() : view == View.ITEMS ? pages.get(page).size() : 0;
+        int max = Math.max(0, (size + cols - 1) / cols - ROWS);
+        scroll = Math.max(0, Math.min(scroll - steps, max));
         return true;
     }
 
     @Override
     public boolean keyPressed(KeyEvent event) {
+        var player = minecraft.player;
+        if (PocketInv.toggle.matches(event)) {
+            PocketInv.vanillaMode = true;
+            minecraft.gui.setScreen(creative
+                    ? new CreativeModeInventoryScreen(player, player.connection.enabledFeatures(),
+                            minecraft.options.operatorItemsTab().get())
+                    : new InventoryScreen(player));
+            return true;
+        }
         if (minecraft.options.keyInventory.matches(event)) {
             onClose();
             return true;
         }
         return super.keyPressed(event);
+    }
+
+    @Override
+    public void onClose() {
+        minecraft.player.closeContainer();
     }
 
     @Override
